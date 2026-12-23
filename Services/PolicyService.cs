@@ -24,7 +24,34 @@ public class PolicyService(NpgsqlDataSource dataSource)
             embedding vector(768) NOT NULL
         );
         CREATE INDEX IF NOT EXISTS policy_chunks_embedding_idx ON policy_chunks USING hnsw (embedding vector_cosine_ops);
+        CREATE TABLE IF NOT EXISTS search_runs (
+            id SERIAL PRIMARY KEY,
+            run_no INT NOT NULL,
+            asked_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            question TEXT NOT NULL,
+            best_score DOUBLE PRECISION NOT NULL,
+            no_source BOOLEAN NOT NULL,
+            candidates JSONB NOT NULL
+        );
         """;
+
+    /// <summary>How many nearest chunks are looked at for one question.</summary>
+    public const int CandidateCount = 3;
+
+    /// <summary>A chunk counts as a source only when its similarity is at least this score.</summary>
+    public const double MinScore = 0.5;
+
+    private static readonly string[] PracticeQuestions =
+    [
+        "Can a customer return a gift card?",
+        "How fast is a refund paid?",
+        "Can a business account order an item with a 20-day supplier lead time?",
+        "Can a customer return opened software?",
+        "Can a customer return an item after 45 days?",
+        "Do refunds for store credit go back to a card?",
+        "What is the warranty on a laptop?",
+        "Do you ship orders to Canada?"
+    ];
 
     private static readonly (string Title, string Body)[] PracticeData =
     [
@@ -127,29 +154,68 @@ public class PolicyService(NpgsqlDataSource dataSource)
         return true;
     }
 
-    /// <summary>The three chunks nearest to the question, by cosine distance; score is the similarity (1 is identical).</summary>
-    public async Task<List<SearchHitDto>> SearchAsync(string question)
+    /// <summary>The nearest chunks to the question, with the source rule applied. Sources are the candidates at or above MinScore.</summary>
+    public async Task<AskResultDto> AskAsync(string question)
     {
         await EnsureSchemaAsync();
-        var query = new Vector(await PolicyEmbedder.EmbedQueryAsync(question));
+        var candidates = await NearestAsync(new Vector(await PolicyEmbedder.EmbedQueryAsync(question)));
+        return new AskResultDto(question, !candidates.Any(hit => hit.IsSource), candidates);
+    }
 
+    /// <summary>Runs the practice questions and saves each answer in search_runs under one run number.</summary>
+    public async Task<TestSetRunDto> RunTestSetAsync()
+    {
+        await EnsureSchemaAsync();
+        var results = new List<AskResultDto>();
+        foreach (var question in PracticeQuestions)
+            results.Add(await AskAsync(question));
+
+        await using var conn = await dataSource.OpenConnectionAsync();
+        await using var tx = await conn.BeginTransactionAsync();
+        int runNo;
+        await using (var next = new NpgsqlCommand("SELECT COALESCE(MAX(run_no), 0) + 1 FROM search_runs", conn, tx))
+        {
+            runNo = (int)(await next.ExecuteScalarAsync())!;
+        }
+        foreach (var result in results)
+        {
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO search_runs (run_no, question, best_score, no_source, candidates)
+                VALUES (@run, @question, @best, @none, @candidates::jsonb)
+                """, conn, tx);
+            insert.Parameters.AddWithValue("run", runNo);
+            insert.Parameters.AddWithValue("question", result.Question);
+            insert.Parameters.AddWithValue("best", result.Candidates.Max(hit => hit.Score));
+            insert.Parameters.AddWithValue("none", result.NoSource);
+            insert.Parameters.AddWithValue("candidates", System.Text.Json.JsonSerializer.Serialize(result.Candidates));
+            await insert.ExecuteNonQueryAsync();
+        }
+        await tx.CommitAsync();
+        return new TestSetRunDto(runNo, results);
+    }
+
+    /// <summary>The CandidateCount chunks nearest to the vector, by cosine distance; score is the similarity (1 is identical).</summary>
+    private async Task<List<SearchHitDto>> NearestAsync(Vector query)
+    {
         await using var conn = await dataSource.OpenConnectionAsync();
         await using var cmd = new NpgsqlCommand("""
             SELECT c.id, c.document_id, d.title, c.chunk_number, c.chunk_text, 1 - (c.embedding <=> @query) AS score
             FROM policy_chunks c
             JOIN policy_documents d ON d.id = c.document_id
             ORDER BY c.embedding <=> @query
-            LIMIT 3
+            LIMIT @count
             """, conn);
         cmd.Parameters.AddWithValue("query", query);
+        cmd.Parameters.AddWithValue("count", CandidateCount);
 
         var hits = new List<SearchHitDto>();
         await using var reader = await cmd.ExecuteReaderAsync();
         while (await reader.ReadAsync())
         {
+            var score = reader.GetDouble(5);
             hits.Add(new SearchHitDto(
                 reader.GetInt32(0), reader.GetInt32(1), reader.GetString(2),
-                reader.GetInt32(3), reader.GetString(4), reader.GetDouble(5)));
+                reader.GetInt32(3), reader.GetString(4), score, score >= MinScore));
         }
         return hits;
     }

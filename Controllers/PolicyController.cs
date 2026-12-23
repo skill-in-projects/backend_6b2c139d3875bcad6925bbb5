@@ -35,13 +35,16 @@ public class PolicyController(PolicyService policy) : ControllerBase
         return Ok(new { loaded = true });
     });
 
-    [HttpPost("search")]
-    public Task<IActionResult> Search([FromBody] SearchRequest request) => Answer(async () =>
+    [HttpPost("ask")]
+    public Task<IActionResult> Ask([FromBody] SearchRequest request) => Answer(async () =>
     {
         if (string.IsNullOrWhiteSpace(request.Query)) return BadRequest(new { error = "Type a question first." });
 
-        return Ok(await policy.SearchAsync(request.Query.Trim()));
+        return Ok(await policy.AskAsync(request.Query.Trim()));
     });
+
+    [HttpPost("test-set")]
+    public Task<IActionResult> RunTestSet() => Answer(async () => Ok(await policy.RunTestSetAsync()));
 
     /// <summary>When the embedding service refuses, answer 503 with its code and a message the user can read.</summary>
     private async Task<IActionResult> Answer(Func<Task<IActionResult>> action)
