@@ -1,3 +1,6 @@
+using Npgsql;
+using Pgvector;
+
 var builder = WebApplication.CreateBuilder(args);
 
 // Add services to the container
@@ -98,6 +101,15 @@ if (!string.IsNullOrEmpty(rawConnectionString))
     builder.Configuration["ConnectionStrings:DefaultConnection"] = connectionString;
 }
 
+// One shared PostgreSQL source with the pgvector type turned on, so vectors can be saved and searched
+builder.Services.AddSingleton(_ =>
+{
+    var dataSourceBuilder = new Npgsql.NpgsqlDataSourceBuilder(builder.Configuration.GetConnectionString("DefaultConnection"));
+    dataSourceBuilder.UseVector();
+    return dataSourceBuilder.Build();
+});
+builder.Services.AddSingleton<Backend.Services.PolicyService>();
+
 // Configure URL for Railway deployment
 var port = Environment.GetEnvironmentVariable("PORT");
 var url = string.IsNullOrEmpty(port) ? "http://0.0.0.0:8080" : $"http://0.0.0.0:{port}";
@@ -109,6 +121,7 @@ var app = builder.Build();
 // This ensures it catches all exceptions in the pipeline
 app.UseMiddleware<Backend.Middleware.GlobalExceptionHandlerMiddleware>();
 app.UseMiddleware<Backend.Middleware.ReadOnlyDatabaseMiddleware>();
+app.UseMiddleware<Backend.Middleware.DatabaseRestingMiddleware>();
 
 // Enable Swagger in all environments (including production)
 app.UseSwagger();
